@@ -7,16 +7,23 @@ off again.
 
     python server.py          open the receiving window
     python server.py --info   print the address and token for the iPhone shortcut
+
+On Linux (Ubuntu) it runs in a terminal; Q or Ctrl+C ends it. The laptop's own Wi-Fi network is only started with
+the extra flag --hotspot (through nmcli), because most Wi-Fi cards drop the current Wi-Fi when they act as an access
+point. Nothing runs after the window closes: no service, no helper process.
+
+Settings for tests and special setups (environment): PHONE_INBOX_FOLDER (where files go), PHONE_INBOX_PORT,
+PHONE_INBOX_CONFIG (config file; the log and hotspot marker live next to it).
 """
 import ctypes
 import json
 import logging
 import mimetypes
-import msvcrt
 import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -29,28 +36,39 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    import msvcrt
+else:
+    import select
+    import termios
+    import tty
+
 try:
     import segno
-except ImportError:
-    sys.exit("  Missing the QR code library. Run setup.ps1, or:  py -3 -m pip install --user segno")
+except ImportError:  # only the hotspot's QR code needs it
+    segno = None
 
-PORT = 8765
+PORT = int(os.environ.get("PHONE_INBOX_PORT") or 8765)
 HOME = Path(__file__).resolve().parent
-CONFIG_PATH = HOME / "config.json"
+CONFIG_PATH = Path(os.environ.get("PHONE_INBOX_CONFIG") or HOME / "config.json")
+STATE = CONFIG_PATH.parent  # inbox.log and the hotspot marker go next to the config
 DATE_FORMAT = "%Y-%m-%d_%H-%M-%S"
 CHUNK = 1024 * 1024
 NOTIFY_DELAY_S = 5  # one notification per batch, sent this long after the last file
 HOTSPOT_CHECK_S = 30  # Windows turns an unused hotspot off after a while; switch it back on
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-HOTSPOT_PREFIX = "192.168.137."  # Windows always gives its Mobile Hotspot network these addresses
-MARKER = HOME / "hotspot-owned.txt"  # holds the window's process ID while it has the hotspot on
+HOTSPOT_PREFIX = "192.168.137." if WINDOWS else "10.42."  # what Windows / NetworkManager give their hotspot networks
+HOTSPOT_CON = "phone-inbox"  # name of the NetworkManager connection made by --hotspot (Linux)
+USE_HOTSPOT = WINDOWS or "--hotspot" in sys.argv  # Linux: only on request
+MARKER = STATE / "hotspot-owned.txt"  # holds the window's process ID while it has the hotspot on
 CONTENT_TYPES = {
     "image/heic": ".HEIC", "image/heif": ".HEIC", "image/jpeg": ".JPG", "image/png": ".PNG",
     "image/gif": ".GIF", "image/x-adobe-dng": ".DNG", "video/quicktime": ".MOV", "video/mp4": ".MP4",
 }
 IMAGES = {".HEIC", ".JPG", ".PNG", ".GIF", ".WEBP", ".AVIF"}
 SAME_TYPE = {".JPEG": ".JPG", ".HEIF": ".HEIC"}
-EXIFTOOL = shutil.which("exiftool") or str(Path.home() / "AppData/Local/Programs/ExifTool/exiftool.exe")
+EXIFTOOL = shutil.which("exiftool") or str(Path.home() / "AppData/Local/Programs/ExifTool/exiftool.exe")  # Linux: apt install libimage-exiftool-perl
 
 log = logging.getLogger("phone-inbox")
 
@@ -59,8 +77,15 @@ def load_config():
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.exists() else {}
     config.setdefault("token", secrets.token_urlsafe(16))
     config.setdefault("folder", str(Path.home() / "Pictures" / "From iPhone"))
+    if not WINDOWS:  # config.json may come from Windows: its "folder" is a drive path there, so Linux has its own key
+        config.setdefault("folder_linux", str(Path.home() / "Pictures" / "From iPhone"))
     CONFIG_PATH.write_text(json.dumps(config, indent=2), encoding="utf-8")
     return config
+
+
+def inbox_folder(config):
+    """Where files are saved: PHONE_INBOX_FOLDER, else the config's folder (Linux: folder_linux)."""
+    return Path(os.environ.get("PHONE_INBOX_FOLDER") or config["folder" if WINDOWS else "folder_linux"]).expanduser()
 
 
 # ---------- files ----------
@@ -99,6 +124,8 @@ def phone_time(text):
 def set_file_times(path, stamp):
     """Sets the file's modified and created time. Windows shows "Date created" too, which os.utime can't set."""
     os.utime(path, (stamp, stamp))
+    if not WINDOWS:  # Linux files have no settable creation time
+        return
     kernel32 = ctypes.windll.kernel32
     kernel32.CreateFileW.restype = ctypes.c_void_p
     kernel32.SetFileTime.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 3
@@ -143,7 +170,7 @@ def clean_name(name):
 
 
 class Notifier:
-    """Shows one Windows notification per batch of received files."""
+    """Shows one desktop notification per batch of received files (Windows toast, Linux notify-send)."""
 
     def __init__(self, folder):
         self.folder = folder
@@ -165,6 +192,13 @@ class Notifier:
             count, self.count = self.count, 0
         text = f"{count} file{'s' if count != 1 else ''} received. Click to open the folder."
         print(f"\n  Batch done: {text.split('.')[0]}.\n")
+        if not WINDOWS:
+            if shutil.which("notify-send"):
+                try:
+                    subprocess.Popen(["notify-send", "-a", "Phone Inbox", "From iPhone", f"{count} file{'s' if count != 1 else ''} received in {self.folder}"])
+                except OSError as e:
+                    log.warning("notification failed: %s", e)
+            return
         folder_url = "file:///" + quote(str(self.folder).replace("\\", "/"))
         xml = (
             f'<toast activationType="protocol" launch="{folder_url}">'
@@ -190,10 +224,11 @@ class Notifier:
 class ExclusiveServer(ThreadingHTTPServer):
     """On Windows the default "reuse address" option lets a second program take the same port, which
     would let two windows run at once. This claims the port exclusively instead."""
-    allow_reuse_address = False
+    allow_reuse_address = not WINDOWS  # on Linux SO_REUSEADDR never lets a second listener share a port
 
     def server_bind(self):
-        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        if WINDOWS:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
 
@@ -244,7 +279,7 @@ class Handler(BaseHTTPRequestHandler):
         ext = query.get("ext", "").strip(".")
         if query.get("name") and ext and not query["name"].lower().endswith("." + ext.lower()):
             query["name"] += "." + ext
-        folder = Path(self.server.config["folder"])
+        folder = inbox_folder(self.server.config)
         folder.mkdir(parents=True, exist_ok=True)
         part = folder / f".incoming-{os.getpid()}-{secrets.token_hex(6)}.part"
         try:
@@ -340,7 +375,74 @@ class Handler(BaseHTTPRequestHandler):
 def current_network():
     """Returns (network name, laptop address, prefix length, router address, login type) of the main
     connection. The login type is how Windows' network API names it (e.g. "RsnaPsk" for a WPA2 shared
-    password, "Rsna" for a WPA2 personal login), the same in every Windows language; "Wired" for cables."""
+    password, "Rsna" for a WPA2 personal login), the same in every Windows language; "Wired" for cables.
+    On Linux the same names are derived from NetworkManager's key-management setting."""
+    return current_network_windows() if WINDOWS else current_network_linux()
+
+
+def run_quiet(args, timeout=15):
+    """Output of a command, or "" when it is missing, fails or hangs."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def default_route():
+    """(interface, router address) of the IPv4 default route, from /proc/net/route, or None."""
+    try:
+        lines = Path("/proc/net/route").read_text().splitlines()[1:]
+    except OSError:
+        return None
+    best = None
+    for line in lines:
+        f = line.split()
+        if len(f) > 7 and f[1] == "00000000" and int(f[3], 16) & 2:  # default destination, gateway flag
+            if best is None or int(f[6]) < best[0]:  # lowest metric wins
+                best = (int(f[6]), f[0], socket.inet_ntoa(struct.pack("<I", int(f[2], 16))))
+    return best[1:] if best else None
+
+
+def local_ip(toward="192.0.2.1"):
+    """The laptop's own address on the way to `toward` (a UDP socket is connected but nothing is sent)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect((toward, 9))
+            return sock.getsockname()[0]
+        except OSError:
+            return None
+
+
+KEY_MGMT = {"wpa-psk": "RsnaPsk", "sae": "Wpa3Sae", "wpa-eap": "Rsna", "wpa-eap-suite-b-192": "Wpa3Enterprise192Bits",
+            "owe": "Open", "": "Open", "none": "Open"}
+
+
+def current_network_linux():
+    route = default_route()
+    if not route:
+        return None
+    iface, router = route
+    ip = local_ip(router)
+    if not ip:
+        return None
+    prefix = 24
+    for line in run_quiet(["ip", "-4", "-o", "addr", "show", "dev", iface]).splitlines():
+        m = re.search(r"inet \S+?/(\d+)", line)
+        if m:
+            prefix = int(m.group(1))
+            break
+    name, login = iface, "Open"
+    if Path(f"/sys/class/net/{iface}/wireless").exists():
+        name = run_quiet(["nmcli", "-g", "GENERAL.CONNECTION", "device", "show", iface]) or iface
+        keymgmt = run_quiet(["nmcli", "-g", "802-11-wireless-security.key-mgmt", "connection", "show", name])
+        login = KEY_MGMT.get(keymgmt, "Rsna")
+    else:
+        login = "Wired"
+    return name, ip, prefix, router, login
+
+
+def current_network_windows():
     script = (
         "$c = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' }"
         " | Select-Object -First 1;"
@@ -360,6 +462,15 @@ def current_network():
 
 def port_owner():
     """Command line of the program listening on PORT, or None if it can't be found."""
+    if not WINDOWS:
+        out = run_quiet(["ss", "-ltnpH", f"sport = :{PORT}"])
+        m = re.search(r"pid=(\d+)", out)
+        if not m:
+            return None
+        try:
+            return " ".join(Path(f"/proc/{m.group(1)}/cmdline").read_text().split("\0")).strip() or None
+        except OSError:
+            return None
     script = (
         f"$c = Get-NetTCPConnection -LocalPort {PORT} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1;"
         "if ($c) { $p = Get-CimInstance Win32_Process -Filter \"ProcessId=$($c.OwningProcess)\";"
@@ -374,7 +485,17 @@ def port_owner():
 
 
 def arp(ip, source):
-    """Asks the local network which device has this address; returns its hardware address or None."""
+    """Asks the local network which device has this address; returns its hardware address or None.
+    Linux reads the kernel's neighbour table (the router is in it while we use the network)."""
+    if not WINDOWS:
+        try:
+            for line in Path("/proc/net/arp").read_text().splitlines()[1:]:
+                f = line.split()
+                if len(f) >= 4 and f[0] == ip and f[3] != "00:00:00:00:00:00":
+                    return bytes.fromhex(f[3].replace(":", ""))
+        except (OSError, ValueError):
+            pass
+        return None
     mac = (ctypes.c_ubyte * 8)()
     length = ctypes.c_ulong(8)
     to_int = lambda a: struct.unpack("<I", socket.inet_aton(a))[0]
@@ -408,8 +529,35 @@ def network_key(name, ip, router):
     return f"{name} / {mac.hex('-') if mac else router}"
 
 
+def hotspot_linux(mode):
+    """The Linux twin of hotspot.ps1, through NetworkManager. Same answers: "Success", "already ...", the name, or
+    name and password on two lines. Only called with --hotspot."""
+    if not shutil.which("nmcli"):
+        return "nmcli is not installed"
+    active = HOTSPOT_CON in run_quiet(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"]).splitlines()
+    if mode == "on":
+        if active:
+            return "already on"
+        dev = next((l.split(":")[0] for l in run_quiet(["nmcli", "-t", "-f", "DEVICE,TYPE", "device", "status"]).splitlines()
+                    if l.endswith(":wifi")), None)
+        if not dev:
+            return "no Wi-Fi device found"
+        r = subprocess.run(["nmcli", "device", "wifi", "hotspot", "ifname", dev, "con-name", HOTSPOT_CON],
+                           capture_output=True, text=True, timeout=60)
+        return "Success" if r.returncode == 0 else (r.stdout + r.stderr).strip()
+    if mode == "off":
+        if not active:
+            return "already off"
+        r = subprocess.run(["nmcli", "connection", "down", HOTSPOT_CON], capture_output=True, text=True, timeout=60)
+        return "Success" if r.returncode == 0 else (r.stdout + r.stderr).strip()
+    fields = "802-11-wireless.ssid" if mode == "name" else "802-11-wireless.ssid,802-11-wireless-security.psk"
+    return run_quiet(["nmcli", "-s", "-g", fields, "connection", "show", HOTSPOT_CON])
+
+
 def hotspot(mode):
     """Runs hotspot.ps1 with on, off or name; returns its output."""
+    if not WINDOWS:
+        return hotspot_linux(mode)
     result = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
          "-File", str(HOME / "hotspot.ps1"), mode],
@@ -422,7 +570,7 @@ def print_join_qr():
     """Prints the hotspot as a Wi-Fi QR code (like Windows Settings shows), for the iPhone camera.
     The password goes only into the QR code on screen, never into the log."""
     lines = hotspot("wifi").splitlines()
-    if len(lines) < 2:
+    if len(lines) < 2 or segno is None:
         return False
     escape = lambda s: re.sub(r'([\\;,:"])', r"\\\1", s)
     qr = segno.make(f"WIFI:T:WPA;S:{escape(lines[0])};P:{escape(lines[1])};;", error="m")
@@ -449,7 +597,10 @@ def remove_partial_files(folder, pid=None):
 
 def clean_up_previous_run(folder):
     """Undoes what an earlier window left behind if it could not clean up (e.g. power loss)."""
-    if MARKER.exists():
+    if MARKER.exists() and not WINDOWS and not USE_HOTSPOT:
+        print("  The last window left the laptop's own Wi-Fi network on. Start with --hotspot once to switch it off,")
+        print(f"  or run:  nmcli connection down {HOTSPOT_CON}")
+    elif MARKER.exists():
         print("  Cleaning up after the last window, which did not close normally...")
         log.info("previous run left the hotspot on: %s", hotspot("off"))
         MARKER.unlink(missing_ok=True)
@@ -459,7 +610,9 @@ def clean_up_previous_run(folder):
 def start_guard(folder):
     """Starts guard.ps1, a hidden helper that outlives this window: once this process has ended in any
     way (closed, crashed, killed), it turns the hotspot off if this window had turned it on and deletes
-    half-received files."""
+    half-received files. Windows only: Linux starts no helper; a leftover marker is cleaned on the next start."""
+    if not WINDOWS:
+        return
     args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(HOME / "guard.ps1"), "-ParentPid", str(os.getpid()), "-Folder", str(folder)]
     # Its own invisible console, so closing this window doesn't reach it. (With no console at all,
@@ -517,7 +670,7 @@ class Session:
                 MARKER.unlink(missing_ok=True)  # failed, or someone else had it on already: not ours to undo
         if "Success" not in message and "already" not in message:
             print(f"  ! Could not turn it on: {message}")
-            print("    Settings > Network & internet > Mobile hotspot shows the reason.")
+            print("    Settings > Network & internet > Mobile hotspot shows the reason." if WINDOWS else "    Check:  nmcli device status")
             return False
         self.hotspot_name = hotspot("name")
         return True
@@ -546,7 +699,7 @@ class Session:
                 log.info("hotspot off: %s", message)
                 if "Success" in message or "already" in message:
                     MARKER.unlink(missing_ok=True)
-        remove_partial_files(self.config["folder"], os.getpid())
+        remove_partial_files(inbox_folder(self.config), os.getpid())
 
 
 def describe_situation(session):
@@ -572,6 +725,11 @@ def describe_situation(session):
         print(f"\n  On the iPhone: be on the same Wi-Fi ({name}), then run Send to Laptop.")
         print("\n  (If the phone can't connect anyway, press H for the laptop's own network.)")
         return
+    if not USE_HOTSPOT:
+        print("  The laptop's own Wi-Fi network is not started on Linux unless you ask for it (it usually")
+        print("  disconnects the laptop from its current Wi-Fi). Start with  receive-photos.sh --hotspot  to use it.")
+        print(f"\n  On the iPhone: be on the same Wi-Fi ({name}) and try Send to Laptop.")
+        return
     if not session.start_hotspot():
         print(f"\n  On the iPhone: be on the same Wi-Fi ({name}) and try Send to Laptop.")
         return
@@ -587,74 +745,133 @@ def print_hotspot_instructions(session, normal_network):
     print(f"  Then run Send to Laptop. Afterwards tap {normal_network} again.")
 
 
+def firewall_note():
+    """Linux: Ubuntu's ufw is normally off. Reading its state needs no sudo through /etc/ufw/ufw.conf; if it is on,
+    say what to run (never run here: this tool does not use sudo). Returns a text or None."""
+    if not shutil.which("ufw"):
+        return None
+    state = None
+    out = run_quiet(["ufw", "status"])  # needs root: empty when run as a normal user
+    if out:
+        state = "yes" if out.lower().startswith("status: active") else "no"
+    else:
+        try:
+            m = re.search(r"^ENABLED=(\w+)", Path("/etc/ufw/ufw.conf").read_text(), re.M)
+            state = m.group(1).lower() if m else None
+        except OSError:
+            pass
+    if state == "no":
+        return None
+    return (f"The firewall (ufw) {'is on' if state == 'yes' else 'may be on'}. If the phone cannot connect, open the port once with:\n"
+            f"      sudo ufw allow from 192.168.0.0/16 to any port {PORT} proto tcp   (adjust to your network)")
+
+
+def read_key_nonblocking():
+    """Linux: the pressed key (lowercase) if there is one, else "". Only on a terminal."""
+    if sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0]:
+        return sys.stdin.read(1).lower()
+    return ""
+
+
+def server_address():
+    host = os.environ.get("COMPUTERNAME") if WINDOWS else socket.gethostname()
+    return host or "localhost"
+
+
 def main():
     config = load_config()
+    folder = inbox_folder(config)
     if "--info" in sys.argv:
-        host = os.environ.get("COMPUTERNAME", "localhost")
         print(f"\n  URL for the shortcut's \"Get Contents of URL\" action:\n")
-        print(f"    http://{host}.local:{PORT}/upload?token={config['token']}\n")
-        print(f"  Files are saved to {config['folder']}\n")
+        print(f"    http://{server_address()}.local:{PORT}/upload?token={config['token']}")
+        ip = None if WINDOWS else local_ip()
+        if ip:
+            print(f"    http://{ip}:{PORT}/upload?token={config['token']}   (by address, if the name does not work)")
+        print(f"\n  Files are saved to {folder}\n")
         return
 
-    handler = RotatingFileHandler(HOME / "inbox.log", maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    handler = RotatingFileHandler(STATE / "inbox.log", maxBytes=1_000_000, backupCount=1, encoding="utf-8")
     logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(message)s")
-    ctypes.windll.kernel32.SetConsoleTitleW("Phone Inbox")
+    if WINDOWS:
+        ctypes.windll.kernel32.SetConsoleTitleW("Phone Inbox")
     sys.stdout.reconfigure(encoding="utf-8")  # block characters of the QR code
-    os.system("")  # lets the classic Windows console understand the QR code's colour codes
+    if WINDOWS:
+        os.system("")  # lets the classic Windows console understand the QR code's colour codes
 
     try:
         server = ExclusiveServer(("0.0.0.0", PORT), Handler)
     except OSError:
         owner = port_owner()
-        if owner and str(HOME / "server.py").lower() in owner.lower().replace("/", "\\"):
+        if owner and str(HOME / "server.py").lower() in (owner.lower().replace("/", "\\") if WINDOWS else owner.lower()):
             print("  This is already open in another window. Use that one.")
         else:
             print(f"  Another program is using port {PORT}, which this needs:")
             print(f"    {owner or 'unknown program'}")
             print("  Close that program, then open this again.")
-        input("\n  Press Enter to close.")
+        if sys.stdin.isatty():
+            input("\n  Press Enter to close.")
         return
     # Only one window can get this far (the port is taken), so leftovers belong to an earlier run.
-    log.info("window opened, saving to %s", config["folder"])
-    clean_up_previous_run(config["folder"])
-    start_guard(config["folder"])
+    log.info("window opened, saving to %s", folder)
+    clean_up_previous_run(folder)
+    start_guard(folder)
 
     session = Session(config)
     server.config = config
     server.session = session
-    server.notifier = Notifier(config["folder"])
+    server.notifier = Notifier(folder)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    # Closing the window (X), Ctrl+C, logging off: Windows allows a few seconds to clean up, and the
-    # guard finishes whatever doesn't fit in them.
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
-    def on_console_event(event):
-        log.info("window closing (console event %d)", event)
-        session.cleanup()
-        return False
+    if WINDOWS:
+        # Closing the window (X), Ctrl+C, logging off: Windows allows a few seconds to clean up, and the
+        # guard finishes whatever doesn't fit in them.
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+        def on_console_event(event):
+            log.info("window closing (console event %d)", event)
+            session.cleanup()
+            return False
 
-    ctypes.windll.kernel32.SetConsoleCtrlHandler(on_console_event, True)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(on_console_event, True)
+    else:
+        # Closing the terminal (SIGHUP) or `kill` (SIGTERM) ends the loop below like Ctrl+C, and the finally cleans up.
+        def stop(signum, frame):
+            log.info("window closing (signal %d)", signum)
+            raise KeyboardInterrupt
 
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGHUP, stop)
+
+    saved_tty = None
     try:
+        if not WINDOWS and sys.stdin.isatty():
+            saved_tty = termios.tcgetattr(sys.stdin)
+            tty.setcbreak(sys.stdin.fileno())  # keys arrive at once; Ctrl+C still works
         print("\n  Phone Inbox: receive photos and files from iPhone")
         print("  " + "-" * 40)
         describe_situation(session)
         if not Path(EXIFTOOL).exists():
             print("\n  ! ExifTool is missing, so files get the arrival time instead of their real date.")
-            print("    Run setup.ps1 to install it.")
-        print(f"\n  Files go to {config['folder']}")
-        print("  Close this window (or press Q) when you're done.\n")
+            print("    Run setup.ps1 to install it." if WINDOWS else "    Install it:  sudo apt install libimage-exiftool-perl")
+        if not WINDOWS and (note := firewall_note()):
+            print(f"\n  ! {note}")
+        print(f"\n  Files go to {folder}")
+        print("  Close this window (or press Q) when you're done.\n" if WINDOWS else "  Press Q or Ctrl+C when you're done.\n")
 
         last_check = time.monotonic()
         while True:
-            if not ctypes.windll.kernel32.GetConsoleWindow():
-                log.info("window disappeared without closing normally")
-                break
-            if msvcrt.kbhit():
-                key = msvcrt.getwch().lower()
-                if key == "q":
+            if WINDOWS:
+                if not ctypes.windll.kernel32.GetConsoleWindow():
+                    log.info("window disappeared without closing normally")
                     break
-                if key == "h" and not session.hotspot_ours and session.start_hotspot():
+                key = msvcrt.getwch().lower() if msvcrt.kbhit() else ""
+            else:
+                key = read_key_nonblocking()
+            if key == "q":
+                break
+            if key == "h":
+                if not USE_HOTSPOT:
+                    print("  The laptop's own Wi-Fi network needs  receive-photos.sh --hotspot  (see the note above).")
+                elif not session.hotspot_ours and session.start_hotspot():
                     print_hotspot_instructions(session, "your normal Wi-Fi")
                     print()
             if time.monotonic() - last_check > HOTSPOT_CHECK_S:
@@ -667,6 +884,8 @@ def main():
         log.exception("window stopped by an error")
         raise
     finally:
+        if saved_tty is not None:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved_tty)
         session.cleanup()
         server.shutdown()
         server.server_close()

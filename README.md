@@ -13,6 +13,8 @@ Files arrive as the originals, uncompressed, with their own names. Each file's d
 
 Needs Windows 11 (10 should work), [Python 3.8+](https://www.python.org/downloads/) and an iPhone with the Shortcuts app.
 
+Linux (Ubuntu) works too, see [Linux](#linux) below.
+
 ## Setup
 
 On the PC, run this in the project folder. It installs [segno](https://github.com/heuer/segno) and [ExifTool](https://exiftool.org), opens port 8765 for the local network and prints the URL for the shortcut. The `token` in the URL is the shortcut's password; `py -3 server.py --info` prints it again.
@@ -57,6 +59,18 @@ The window remembers what worked on each network. Press **H** to use the PC's ow
 
 > [!WARNING]
 > Some universities and offices forbid personal hotspots. Check the network's rules first. The hotspot only runs while the window is open.
+
+## Linux
+
+Needs Python 3, `exiftool` (`sudo apt install libimage-exiftool-perl`) and an iPhone with the same shortcut as above. The QR code library `segno` is only needed for the hotspot.
+
+```bash
+cd ~/Desktop/tools/phone-inbox
+./receive-photos.sh --info    # prints the URL (with the token) for the shortcut
+./receive-photos.sh           # open the receiver; press Q or Ctrl+C when done
+```
+
+Files go to `~/Pictures/From iPhone` (`folder_linux` in `config.json`). The receiver runs only in that terminal: no service, no helper process, nothing after it closes. If Ubuntu's firewall (`ufw`) is on, the window says so and prints the one `sudo ufw allow ...` command to run yourself; it is normally off. The laptop's own Wi-Fi network is never started by default (most Wi-Fi cards drop the current Wi-Fi to act as an access point); `./receive-photos.sh --hotspot` allows it through `nmcli` (connection `phone-inbox`), and pressing **H** then starts it. If the window was killed with the hotspot on, run `nmcli connection down phone-inbox`.
 
 ## Troubleshooting
 
