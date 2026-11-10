@@ -49,7 +49,7 @@ try:
 except ImportError:  # only the hotspot's QR code needs it
     segno = None
 
-PORT = int(os.environ.get("PHONE_INBOX_PORT") or 8765)
+PORT = int(os.environ.get("PHONE_INBOX_PORT") or 47913)
 HOME = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("PHONE_INBOX_CONFIG") or HOME / "config.json")
 STATE = CONFIG_PATH.parent  # inbox.log and the hotspot marker go next to the config

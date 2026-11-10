@@ -17,7 +17,7 @@ Linux (Ubuntu) works too, see [Linux](#linux) below.
 
 ## Setup
 
-On the PC, run this in the project folder. It installs [segno](https://github.com/heuer/segno) and [ExifTool](https://exiftool.org), opens port 8765 for the local network and prints the URL for the shortcut. The `token` in the URL is the shortcut's password; `py -3 server.py --info` prints it again.
+On the PC, run this in the project folder. It installs [segno](https://github.com/heuer/segno) and [ExifTool](https://exiftool.org), opens port 47913 for the local network and prints the URL for the shortcut. The `token` in the URL is the shortcut's password; `py -3 server.py --info` prints it again.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
@@ -74,7 +74,7 @@ Files go to `~/Pictures/From iPhone` (`folder_linux` in `config.json`). The rece
 
 ## Troubleshooting
 
-If the shortcut can't connect, check that the window is open and the phone is on the same Wi-Fi, then press **H**. Shortcuts also needs *Settings > Privacy & Security > Local Network*. If the window says another program is using port 8765, it names that program; close it and start again.
+If the shortcut can't connect, check that the window is open and the phone is on the same Wi-Fi, then press **H**. Shortcuts also needs *Settings > Privacy & Security > Local Network*. If the window says another program is using port 47913, it names that program; close it and start again.
 
 A file dated by when it was sent either has no date inside (common for images saved from the web or messengers), or ExifTool is missing; run `setup.ps1` again. A file named by date instead of its own name means the shortcut lacks the `X-Name` and `X-Ext` headers. Live Photos arrive as stills, because Shortcuts only passes the image.
 

@@ -25,13 +25,13 @@ if ((Get-Command exiftool -ErrorAction SilentlyContinue) -or (Test-Path "$env:LO
     winget install --id OliverBetz.ExifTool -e --accept-source-agreements --accept-package-agreements
 }
 
-Step 'Firewall rule (lets the iPhone reach this PC on port 8765, local network only)'
+Step 'Firewall rule (lets the iPhone reach this PC on port 47913, local network only)'
 if (Get-NetFirewallRule -DisplayName 'Phone inbox' -ErrorAction SilentlyContinue) {
     '  already there'
 } else {
     '  Windows will ask for administrator permission once.'
     $rule = "New-NetFirewallRule -DisplayName 'Phone inbox' -Description 'phone-inbox: receive photos and files from the iPhone' " +
-            "-Direction Inbound -Action Allow -Protocol TCP -LocalPort 8765 -RemoteAddress LocalSubnet -Profile Private,Public"
+            "-Direction Inbound -Action Allow -Protocol TCP -LocalPort 47913 -RemoteAddress LocalSubnet -Profile Private,Public"
     Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile', '-Command', $rule
     if (-not (Get-NetFirewallRule -DisplayName 'Phone inbox' -ErrorAction SilentlyContinue)) {
         throw 'The firewall rule was not added (was the administrator prompt declined?).'
